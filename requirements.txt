@@ -1,0 +1,15 @@
+fastapi>=0.115.0
+uvicorn>=0.30.0
+python-multipart>=0.0.12
+python-docx>=1.1.2
+docxtpl>=0.19.0
+openpyxl>=3.1.5
+numpy>=1.26.0
+pillow>=10.4.0
+pymupdf>=1.24.0
+pypdf>=5.0.0
+matplotlib>=3.9.0
+rapidocr-onnxruntime>=1.4.0
+opencv-python>=4.10.0
+docx2pdf>=0.1.8
+pywin32>=306; platform_system == "Windows"

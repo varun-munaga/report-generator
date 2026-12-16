@@ -1,0 +1,46 @@
+# Secrets & environment variables
+.env
+.env.*
+!.env.example
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Generated outputs, per-project workspaces & OCR cache
+outputs/
+workspace_projects/
+.ocr_cache.json
+.ocr_cache.json.tmp
+*.tmp
+
+# Raw client/project data (~484 MB) — keep only blank templates in 0-Formats/
+files/*
+!files/0-Formats/
+files/0-Formats/**/~$*
+
+# Microsoft Office / AutoCAD lock & backup files
+~$*
+*.bak
+*.dwl
+*.dwl2
+plot.log
+
+# Logs & OS / editor junk
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

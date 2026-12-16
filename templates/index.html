@@ -476,9 +476,14 @@ async function generateReport() {
       `Generated ${finalData.total_pages}-page PDF across ${finalData.borehole_count} borehole(s) (${finalData.pdf_engine}) · OCR'd ${c.total || 0} photos (Rig=${c.SITE || 0} → top ${c.SITE_SELECTED || 0}, CBP=${c.CORE || 0}, SPT/UDS=${c.SPT || 0}, Lab=${c.LAB || 0}, Calc=${c.CALC || 0})`;
 
     const pdfLink = document.getElementById('downloadFinalPdf');
-    pdfLink.href = finalData.final_pdf_url;
-    pdfLink.download = finalData.final_pdf_name;
-    pdfLink.textContent = `Download Complete Report (.pdf) — ${finalData.final_pdf_name}`;
+    if (finalData.final_pdf_url) {
+      pdfLink.href = finalData.final_pdf_url;
+      pdfLink.download = finalData.final_pdf_name;
+      pdfLink.textContent = `Download Complete Report (.pdf) — ${finalData.final_pdf_name}`;
+      pdfLink.classList.remove('hidden');
+    } else {
+      pdfLink.classList.add('hidden');
+    }
 
     const grid = document.getElementById('outputsGrid');
     grid.innerHTML = '';

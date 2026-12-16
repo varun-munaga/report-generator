@@ -36,6 +36,7 @@ import math
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import tempfile
 import threading
@@ -44,22 +45,44 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-import cv2
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import numpy as np
+try:
+    import cv2
+except Exception:
+    cv2 = None
+
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+except Exception:
+    matplotlib = None
+    plt = None
+
+try:
+    import numpy as np
+except Exception:
+    np = None
+
 import openpyxl
-import pymupdf
+
+try:
+    import pymupdf
+except Exception:
+    pymupdf = None
+
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt
 from docxtpl import DocxTemplate, InlineImage
-from PIL import Image, ImageOps
-from pypdf import PdfWriter
-from rapidocr_onnxruntime import RapidOCR
+from PIL import Image, ImageOps, ImageStat
+from pypdf import PdfReader, PdfWriter
+
+try:
+    from rapidocr_onnxruntime import RapidOCR
+except Exception:
+    RapidOCR = None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 try:
@@ -70,9 +93,14 @@ except Exception:
 FILES_DIR = os.path.join(BASE_DIR, "files")
 FORMATS_DIR = os.path.join(FILES_DIR, "0-Formats", "Report Building Structure 12BH")
 REPORTS_REF_DIR = os.path.join(FILES_DIR, "1-Reports")
-# Output root moved to workspace_projects/<project_slug>/; each run creates its own folder.
-OUTPUTS_ROOT = os.path.join(BASE_DIR, "workspace_projects")
-os.makedirs(OUTPUTS_ROOT, exist_ok=True)
+# Output root: workspace_projects/<project_slug>/ locally, /tmp fallback on read-only serverless (Vercel)
+_default_out_root = "/tmp/workspace_projects" if os.environ.get("VERCEL") else os.path.join(BASE_DIR, "workspace_projects")
+try:
+    os.makedirs(_default_out_root, exist_ok=True)
+    OUTPUTS_ROOT = _default_out_root
+except Exception:
+    OUTPUTS_ROOT = os.path.join(tempfile.gettempdir(), "workspace_projects")
+    os.makedirs(OUTPUTS_ROOT, exist_ok=True)
 
 TEMPLATES = {
     "report_doc": os.path.join(REPORTS_REF_DIR, "1-Report Ismailkhanpet.doc"),
@@ -95,11 +123,16 @@ _OCR_THREAD_LOCAL = threading.local()
 OCR_CACHE_PATH = os.path.join(OUTPUTS_ROOT, ".ocr_cache.json")
 
 
-def _get_rapid_ocr() -> RapidOCR:
+def _get_rapid_ocr() -> Optional[Any]:
+    if RapidOCR is None:
+        return None
     ocr = getattr(_OCR_THREAD_LOCAL, "ocr", None)
     if ocr is None:
-        ocr = RapidOCR()
-        _OCR_THREAD_LOCAL.ocr = ocr
+        try:
+            ocr = RapidOCR()
+            _OCR_THREAD_LOCAL.ocr = ocr
+        except Exception:
+            return None
     return ocr
 
 
@@ -230,27 +263,32 @@ def _to_float(val: Any) -> Optional[float]:
 
 # -------------------- PHOTO QUALITY & MULTI-TIER OCR --------------------
 
-def _crop_yellow_orange_card(pil_img: Image.Image) -> Optional[np.ndarray]:
+def _crop_yellow_orange_card(pil_img: Image.Image) -> Optional[Any]:
     """Detect and crop + 2x upscale yellow/orange sample card region for sharper local OCR."""
-    rgb = np.asarray(pil_img.convert("RGB"), dtype=np.float32)
-    r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
-    mask = (r > 135) & (g > 85) & (b < 125) & ((r - b) > 45) & ((g - b) > 15)
-    ys, xs = np.where(mask)
-    if len(xs) < 250:
+    if cv2 is None or np is None:
         return None
-    h, w = rgb.shape[:2]
-    x0, x1 = int(np.percentile(xs, 3)), int(np.percentile(xs, 97))
-    y0, y1 = int(np.percentile(ys, 3)), int(np.percentile(ys, 97))
-    if (x1 - x0) < 30 or (y1 - y0) < 30:
+    try:
+        rgb = np.asarray(pil_img.convert("RGB"), dtype=np.float32)
+        r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+        mask = (r > 135) & (g > 85) & (b < 125) & ((r - b) > 45) & ((g - b) > 15)
+        ys, xs = np.where(mask)
+        if len(xs) < 250:
+            return None
+        h, w = rgb.shape[:2]
+        x0, x1 = int(np.percentile(xs, 3)), int(np.percentile(xs, 97))
+        y0, y1 = int(np.percentile(ys, 3)), int(np.percentile(ys, 97))
+        if (x1 - x0) < 30 or (y1 - y0) < 30:
+            return None
+        pad_x, pad_y = int(0.03 * w), int(0.03 * h)
+        crop = pil_img.crop((max(0, x0 - pad_x), max(0, y0 - pad_y), min(w, x1 + pad_x), min(h, y1 + pad_y)))
+        scale = min(2.0, 768.0 / max(1, max(crop.size)))
+        if scale > 1.0:
+            crop = crop.resize((int(crop.width * scale), int(crop.height * scale)), Image.Resampling.BILINEAR)
+        else:
+            crop.thumbnail((768, 768), Image.Resampling.BILINEAR)
+        return cv2.cvtColor(np.asarray(crop.convert("RGB")), cv2.COLOR_RGB2BGR)
+    except Exception:
         return None
-    pad_x, pad_y = int(0.03 * w), int(0.03 * h)
-    crop = pil_img.crop((max(0, x0 - pad_x), max(0, y0 - pad_y), min(w, x1 + pad_x), min(h, y1 + pad_y)))
-    scale = min(2.0, 768.0 / max(1, max(crop.size)))
-    if scale > 1.0:
-        crop = crop.resize((int(crop.width * scale), int(crop.height * scale)), Image.Resampling.BILINEAR)
-    else:
-        crop.thumbnail((768, 768), Image.Resampling.BILINEAR)
-    return cv2.cvtColor(np.asarray(crop.convert("RGB")), cv2.COLOR_RGB2BGR)
 
 
 def _score_photo(pil_img: Image.Image, caption: str = "", source_name: str = "") -> float:
@@ -262,18 +300,24 @@ def _score_photo(pil_img: Image.Image, caption: str = "", source_name: str = "")
 
     gray = pil_img.convert("L")
     gray.thumbnail((640, 640))
-    arr = np.asarray(gray, dtype=np.float32)
-    if arr.shape[0] >= 3 and arr.shape[1] >= 3:
-        lap = arr[:-2, 1:-1] + arr[2:, 1:-1] + arr[1:-1, :-2] + arr[1:-1, 2:] - 4.0 * arr[1:-1, 1:-1]
-        lap_var = float(np.var(lap))
+    if np is not None:
+        arr = np.asarray(gray, dtype=np.float32)
+        if arr.shape[0] >= 3 and arr.shape[1] >= 3:
+            lap = arr[:-2, 1:-1] + arr[2:, 1:-1] + arr[1:-1, :-2] + arr[1:-1, 2:] - 4.0 * arr[1:-1, 1:-1]
+            lap_var = float(np.var(lap))
+        else:
+            lap_var = 0.0
+        sharp_score = min(35.0, (lap_var / 450.0) * 35.0)
+        mean_lum = float(np.mean(arr))
+        glare_ratio = float(np.mean(arr >= 250.0))
+        dark_ratio = float(np.mean(arr <= 12.0))
+        bright_score = max(0.0, 25.0 - abs(mean_lum - 128.0) / 128.0 * 14.0 - (glare_ratio + dark_ratio) * 30.0)
     else:
-        lap_var = 0.0
-    sharp_score = min(35.0, (lap_var / 450.0) * 35.0)
-
-    mean_lum = float(np.mean(arr))
-    glare_ratio = float(np.mean(arr >= 250.0))
-    dark_ratio = float(np.mean(arr <= 12.0))
-    bright_score = max(0.0, 25.0 - abs(mean_lum - 128.0) / 128.0 * 14.0 - (glare_ratio + dark_ratio) * 30.0)
+        stat = ImageStat.Stat(gray)
+        mean_lum = float(stat.mean[0]) if stat.mean else 128.0
+        std_lum = float(stat.stddev[0]) if stat.stddev else 40.0
+        sharp_score = min(35.0, (std_lum / 65.0) * 35.0)
+        bright_score = max(0.0, 25.0 - abs(mean_lum - 128.0) / 128.0 * 14.0)
 
     label_score = 5.0
     if BH_REGEX.search(caption or "") or BH_REGEX.search(source_name or ""):
@@ -335,34 +379,39 @@ def _try_vision_ocr(image_bytes: bytes, prompt: str, api_key: Optional[str] = No
 def _run_local_rapid_ocr(pil_img: Image.Image) -> Tuple[List[str], bool]:
     """Run RapidOCR on cropped yellow/orange card if detected, else on downscaled full image."""
     ocr = _get_rapid_ocr()
-    card_crop = _crop_yellow_orange_card(pil_img)
-    card_detected = card_crop is not None
-    lines: List[str] = []
+    if ocr is None or cv2 is None or np is None:
+        return [], False
+    try:
+        card_crop = _crop_yellow_orange_card(pil_img)
+        card_detected = card_crop is not None
+        lines: List[str] = []
 
-    if card_crop is not None:
-        ch, cw = card_crop.shape[:2]
-        if cw < 750:
-            scale = min(2.0, 900.0 / max(1, cw))
-            card_crop = cv2.resize(card_crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        res_card, _ = ocr(card_crop)
-        for item in (res_card or []):
+        if card_crop is not None:
+            ch, cw = card_crop.shape[:2]
+            if cw < 750:
+                scale = min(2.0, 900.0 / max(1, cw))
+                card_crop = cv2.resize(card_crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            res_card, _ = ocr(card_crop)
+            for item in (res_card or []):
+                txt = str(item[1]).strip()
+                if txt:
+                    lines.append(txt)
+            if lines:
+                return lines, True
+
+        bgr = cv2.cvtColor(np.asarray(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
+        h, w = bgr.shape[:2]
+        if max(h, w) > 800:
+            s = 800.0 / max(h, w)
+            bgr = cv2.resize(bgr, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA)
+        res_full, _ = ocr(bgr)
+        for item in (res_full or []):
             txt = str(item[1]).strip()
             if txt:
                 lines.append(txt)
-        if lines:
-            return lines, True
-
-    bgr = cv2.cvtColor(np.asarray(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
-    h, w = bgr.shape[:2]
-    if max(h, w) > 800:
-        s = 800.0 / max(h, w)
-        bgr = cv2.resize(bgr, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA)
-    res_full, _ = ocr(bgr)
-    for item in (res_full or []):
-        txt = str(item[1]).strip()
-        if txt:
-            lines.append(txt)
-    return lines, card_detected
+        return lines, card_detected
+    except Exception:
+        return [], False
 
 
 def _classify_photo_role(path_or_name: str, ocr_text: str, w: int, h: int, ocr_cat: str = "") -> str:
@@ -552,34 +601,45 @@ def _ocr_borelog_pdf(pdf_path: str, use_vision: bool = False, api_key: Optional[
         "raw_lines": [],
         "core_runs": [],
     }
+    if pymupdf is None:
+        print(f"[WARN] pymupdf not installed — skipping OCR on {os.path.basename(pdf_path)}.", flush=True)
+        return info
     try:
         with pymupdf.open(pdf_path) as doc:
             ocr = _get_rapid_ocr()
             all_lines: List[str] = []
             for pidx, page in enumerate(doc):
-                dpi = 200 if pidx in (0, len(doc) - 1) else 150
-                pix = page.get_pixmap(dpi=dpi)
-                arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
-                bgr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR if pix.n == 4 else cv2.COLOR_RGB2BGR)
+                if cv2 is None or np is None:
+                    txt = page.get_text("text") or ""
+                    lines = [l.strip() for l in txt.splitlines() if l.strip()]
+                    if not lines:
+                        continue
+                else:
+                    dpi = 200 if pidx in (0, len(doc) - 1) else 150
+                    pix = page.get_pixmap(dpi=dpi)
+                    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
+                    bgr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR if pix.n == 4 else cv2.COLOR_RGB2BGR)
 
-                if pidx == 0 and (use_vision or api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or os.environ.get("OPENAI_API_KEY")):
-                    _, enc = cv2.imencode(".jpg", bgr)
-                    v = _try_vision_ocr(
-                        enc.tobytes(),
-                        "Extract header fields from this geotechnical field borelog as JSON: "
-                        "borehole_no, dos, doc, lat, lon, total_depth_m.",
-                        api_key=api_key,
-                    )
-                    if v:
-                        info["dos"] = v.get("dos") or info["dos"]
-                        info["doc"] = v.get("doc") or info["doc"]
-                        info["lat"] = v.get("lat") or info["lat"]
-                        info["lon"] = v.get("lon") or info["lon"]
-                        if v.get("total_depth_m"):
-                            info["total_depth"] = _to_float(v["total_depth_m"])
+                    if pidx == 0 and (use_vision or api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or os.environ.get("OPENAI_API_KEY")):
+                        _, enc = cv2.imencode(".jpg", bgr)
+                        v = _try_vision_ocr(
+                            enc.tobytes(),
+                            "Extract header fields from this geotechnical field borelog as JSON: "
+                            "borehole_no, dos, doc, lat, lon, total_depth_m.",
+                            api_key=api_key,
+                        )
+                        if v:
+                            info["dos"] = v.get("dos") or info["dos"]
+                            info["doc"] = v.get("doc") or info["doc"]
+                            info["lat"] = v.get("lat") or info["lat"]
+                            info["lon"] = v.get("lon") or info["lon"]
+                            if v.get("total_depth_m"):
+                                info["total_depth"] = _to_float(v["total_depth_m"])
 
-                res, _ = ocr(bgr)
-                lines = [str(r[1]).strip() for r in (res or []) if str(r[1]).strip()]
+                    if ocr is None:
+                        continue
+                    res, _ = ocr(bgr)
+                    lines = [str(r[1]).strip() for r in (res or []) if str(r[1]).strip()]
                 all_lines.extend(lines)
                 joined_pg = " ".join(lines)
 
@@ -681,21 +741,27 @@ def _parse_client_coordinates(client_files: List[str]) -> Dict[str, Dict[str, An
             pass
 
     # 2. Coordinates PDF ("N 1950582 E 198750 \n 1.")
+    def _pdf_first_page_text(pdf_file: str) -> str:
+        if pymupdf is not None:
+            with pymupdf.open(pdf_file) as doc:
+                return doc[0].get_text("text") or ""
+        reader = PdfReader(pdf_file)
+        return (reader.pages[0].extract_text() or "") if reader.pages else ""
+
     for p in client_files:
         if p.lower().endswith(".pdf") and "coordinate" in os.path.basename(p).lower():
             try:
-                with pymupdf.open(p) as doc:
-                    txt = doc[0].get_text("text")
-                    matches = re.findall(r"N\s*(\d+(?:\.\d+)?)\s*E\s*(\d+(?:\.\d+)?)\s*(\d+)\.", txt)
-                    for n_s, e_s, idx_s in matches:
-                        bh = f"BH-{int(idx_s)}"
-                        if bh not in coords:
-                            coords[bh] = {"easting": float(e_s), "northing": float(n_s), "lat": None, "lon": None, "rl": None}
-                        else:
-                            # Keep KML sub-meter precision if within 2m, else update
-                            if abs(coords[bh]["easting"] - float(e_s)) > 5:
-                                coords[bh]["easting"] = float(e_s)
-                                coords[bh]["northing"] = float(n_s)
+                txt = _pdf_first_page_text(p)
+                matches = re.findall(r"N\s*(\d+(?:\.\d+)?)\s*E\s*(\d+(?:\.\d+)?)\s*(\d+)\.", txt)
+                for n_s, e_s, idx_s in matches:
+                    bh = f"BH-{int(idx_s)}"
+                    if bh not in coords:
+                        coords[bh] = {"easting": float(e_s), "northing": float(n_s), "lat": None, "lon": None, "rl": None}
+                    else:
+                        # Keep KML sub-meter precision if within 2m, else update
+                        if abs(coords[bh]["easting"] - float(e_s)) > 5:
+                            coords[bh]["easting"] = float(e_s)
+                            coords[bh]["northing"] = float(n_s)
             except Exception:
                 pass
 
@@ -704,16 +770,15 @@ def _parse_client_coordinates(client_files: List[str]) -> Dict[str, Dict[str, An
     for p in client_files:
         if p.lower().endswith(".pdf") and "coordinate" not in os.path.basename(p).lower():
             try:
-                with pymupdf.open(p) as doc:
-                    txt = doc[0].get_text("text")
-                    for m in re.findall(r"\b(\d{3}\.\d{3})\b", txt):
-                        v = float(m)
-                        if 100.0 <= v <= 1500.0:
-                            elevations.append(v)
+                txt = _pdf_first_page_text(p)
+                for m in re.findall(r"\b(\d{3}\.\d{3})\b", txt):
+                    v = float(m)
+                    if 100.0 <= v <= 1500.0:
+                        elevations.append(v)
             except Exception:
                 pass
     if elevations:
-        med_rl = round(float(np.median(elevations)), 3)
+        med_rl = round(float(statistics.median(elevations)), 3)
         for bh, item in coords.items():
             if item.get("rl") is None:
                 # Assign survey site elevation baseline
@@ -1174,7 +1239,8 @@ def _word_batch_convert(jobs: List[Tuple[str, str, int]]) -> str:
 
     soffice = shutil.which("soffice") or shutil.which("libreoffice")
     if not soffice:
-        raise RuntimeError("Neither MS Word COM nor LibreOffice is available.")
+        print("[WARN] Neither MS Word COM nor LibreOffice is available — skipping DOCX/DOC-to-PDF conversion.", flush=True)
+        return "Unavailable (DOCX/XLSX only)"
     for src, dst, fmt in jobs:
         ext = "docx" if fmt == 16 else "pdf"
         out_dir = os.path.dirname(os.path.abspath(dst))
@@ -1808,6 +1874,9 @@ def _generate_ssp_profile_chart_pdf(
     tmpdir: str,
 ) -> str:
     """Generate a visual Sub-Surface Profile cross-section PDF from the parsed borehole layers."""
+    if plt is None or np is None:
+        print("[WARN] matplotlib/numpy not installed — skipping SSP profile chart PDF.", flush=True)
+        return ""
     strata = eng_tables["strata_summary"]
     locs = {x["borehole_no"]: float(x["reduced_level"]) for x in eng_tables["borehole_locations"]}
     if not strata:
@@ -2385,13 +2454,19 @@ def run_pipeline(
 
         # Main Report (1-Report <Site>.docx & .pdf)
         if os.path.exists(TEMPLATES["report_doc"]):
-            raw_rep_docx = os.path.join(tmpdir, "raw_report.docx")
-            _word_batch_convert([(TEMPLATES["report_doc"], raw_rep_docx, 16)])
-            out_rep_docx = os.path.join(out_dir, f"1-Report {site_tag}.docx")
-            out_rep_pdf = os.path.join(out_dir, f"1-Report {site_tag}.pdf")
-            _build_main_report_docx(raw_rep_docx, out_rep_docx, meta, eng_tables, geology_topo, geology_text, tmpdir)
-            word_pdf_jobs.append((out_rep_docx, out_rep_pdf, 17))
-            generated_docx_pdfs["main"] = out_rep_pdf
+            try:
+                raw_rep_docx = os.path.join(tmpdir, "raw_report.docx")
+                _word_batch_convert([(TEMPLATES["report_doc"], raw_rep_docx, 16)])
+                if os.path.exists(raw_rep_docx):
+                    out_rep_docx = os.path.join(out_dir, f"1-Report {site_tag}.docx")
+                    out_rep_pdf = os.path.join(out_dir, f"1-Report {site_tag}.pdf")
+                    _build_main_report_docx(raw_rep_docx, out_rep_docx, meta, eng_tables, geology_topo, geology_text, tmpdir)
+                    word_pdf_jobs.append((out_rep_docx, out_rep_pdf, 17))
+                    generated_docx_pdfs["main"] = out_rep_pdf
+                else:
+                    print("[WARN] Skipping Main Report .doc conversion (Word COM/LibreOffice unavailable).", flush=True)
+            except Exception as exc:
+                print(f"[WARN] Skipping Main Report generation: {exc}", flush=True)
 
         # Appendix VI: Site Photographs (top 2 per borehole)
         if best_site_by_bh and os.path.exists(TEMPLATES["app6_docx"]):
@@ -2464,14 +2539,20 @@ def run_pipeline(
         final_pdf_path = os.path.join(out_dir, final_pdf_name)
 
         writer = PdfWriter()
+        appended_any = False
         for part in stitch_order:
             if part and os.path.exists(part):
                 writer.append(part)
-        with open(final_pdf_path, "wb") as fout:
-            writer.write(fout)
-
-        with pymupdf.open(final_pdf_path) as mpdf:
-            total_pages = len(mpdf)
+                appended_any = True
+        if appended_any:
+            with open(final_pdf_path, "wb") as fout:
+                writer.write(fout)
+            total_pages = len(PdfReader(final_pdf_path).pages)
+            final_pdf_url = f"/download/{slug}/{final_pdf_name}"
+        else:
+            final_pdf_name = ""
+            final_pdf_url = ""
+            total_pages = 0
 
     # Collect all output files cleanly for UI download list
     all_outputs = []
@@ -2490,7 +2571,7 @@ def run_pipeline(
         "pdf_engine": pdf_engine,
         "total_pages": total_pages,
         "final_pdf_name": final_pdf_name,
-        "final_pdf_url": f"/download/{slug}/{final_pdf_name}",
+        "final_pdf_url": final_pdf_url,
         "borehole_count": len(bhs),
         "photo_counts": {
             "total": len(extracted_photos),
